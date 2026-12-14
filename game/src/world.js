@@ -1,402 +1,478 @@
-// The game itself: one state machine for casting, waiting, biting, fighting
-// and catching, plus the day clock, the creel, the log and the shop.
-// Rendering lives in render.js; this file only decides what happens.
+// Game state: the day clock, the creel, the shop, and the fishing
+// state machine (idle -> charging -> flying -> waiting -> bite -> fight
+// -> caught). Panels (log / shop / help / day-end) pause the fishing.
+
 import {
-  VIEW, WATER_TOP, DOCK_X, DAY_START_MINUTES, DAY_END_MINUTES,
-  MINUTES_PER_SECOND, GEAR, BITE_WINDOW, TENSION_GREEN_LOW, TENSION_GREEN_HIGH,
-  TENSION_ESCAPE_LOW, CAST_CHARGE_SECONDS,
+  ANGLER, BITE_WAIT, BITE_WINDOW_SECONDS, CAST, DAY, FIGHT,
+  FISH, PALETTES, SHOP, SPOTS, START_GEAR, paletteForHour,
 } from './config.js';
-import { rollFish, zoneAt } from './fish.js';
-import { clamp, range } from './random.js';
+import { availableSpecies, rollFish, totalValue } from './fish.js';
+import { isMuted, setMuted, sfx } from './audio.js';
 
-export const PHASE_IDLE = 'idle';
-export const PHASE_TITLE = 'title';
-export const PHASE_CHARGING = 'charging';
-export const PHASE_CASTING = 'casting';
-export const PHASE_WAITING = 'waiting';
-export const PHASE_BITE = 'bite';
-export const PHASE_FIGHT = 'fight';
-export const PHASE_CAUGHT = 'caught';
-export const PHASE_DAYOVER = 'dayover';
-
-// HUD buttons, in canvas pixels. render.js draws them; handleClick reads them.
+// HUD button hit-boxes (canvas coords). render.js draws them here;
+// world.js hit-tests them here, so the two never drift apart.
 export const HUD_BUTTONS = {
-  log: { x: 980, y: 10, w: 88, h: 34, label: '日志 L' },
-  shop: { x: 1076, y: 10, w: 88, h: 34, label: '商店 B' },
-  help: { x: 1172, y: 10, w: 88, h: 34, label: '帮助 H' },
+  log: { x: 985, y: 10, w: 88, h: 34, label: '日志 L' },
+  shop: { x: 1085, y: 10, w: 88, h: 34, label: '商店 B' },
+  help: { x: 1185, y: 10, w: 88, h: 34, label: '帮助 H' },
 };
 
-function gearById(id) {
-  return GEAR.find((g) => g.id === id);
+// Panel frames (canvas coords).
+export const PANEL = { x: 170, y: 60, w: 940, h: 600 };
+export const LOG_ROW_H = 44;
+export const DAYEND = { x: 360, y: 170, w: 560, h: 380 };
+
+// Shop layout: two columns (rod+reel | line+bait), one source of truth
+// for drawing (render.js) and hit-testing (handleShopClick below).
+export const SHOP_ROW_H = 46;
+export const SHOP_ROWS_Y = PANEL.y + 108;
+export const SHOP_BUY_W = 100;
+export function shopRows() {
+  const rows = [];
+  const cols = [
+    { x: PANEL.x + 40, groups: ['rod', 'reel'] },
+    { x: PANEL.x + 490, groups: ['line', 'bait'] },
+  ];
+  for (const col of cols) {
+    let row = 0;
+    for (const g of col.groups) {
+      rows.push({ kind: 'header', group: g, x: col.x, y: SHOP_ROWS_Y + row * SHOP_ROW_H });
+      row++;
+      for (const item of SHOP.filter((s) => s.group === g)) {
+        rows.push({ kind: 'item', group: g, item, x: col.x, y: SHOP_ROWS_Y + row * SHOP_ROW_H });
+        row++;
+      }
+    }
+  }
+  return rows;
+}
+export function shopBuyRect(row) {
+  return { x: row.x + 310, y: row.y + 4, w: SHOP_BUY_W, h: 32 };
+}
+
+function inRect(x, y, r) {
+  return x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
+}
+
+export function fmtTime(clockMin) {
+  const h = Math.floor(clockMin / 60);
+  const m = Math.floor(clockMin % 60);
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
 }
 
 export class World {
-  constructor(rng, sfx) {
+  constructor(rng) {
     this.rng = rng;
-    this.sfx = sfx;
-    this.reset();
-  }
-
-  reset() {
-    this.phase = PHASE_TITLE;
-    this.panel = null; // null | 'log' | 'shop' | 'help'
     this.day = 1;
-    this.minutes = DAY_START_MINUTES;
-    this.coins = 0;
-    this.catches = 0;
-    this.totalEarned = 0;
-    this.biggest = null;
-    this.creel = []; // caught but unsold fish
-    this.log = []; // today's entries: {fish, sold}
-    this.owned = { rod: ['rod-bamboo'], reel: ['reel-hand'], line: ['line-nylon'], bait: ['bait-bread'] };
-    this.equipped = { rod: 'rod-bamboo', reel: 'reel-hand', line: 'line-nylon', bait: 'bait-bread' };
-    this.power = 0;
-    this.castDistance = 0;
-    this.bobber = { x: 0, y: 0 };
-    this.castAnim = 0;
-    this.waitTimer = 0;
-    this.approach = 0; // 0..1, how close the fish shadows are to the bobber
-    this.biteTimer = 0;
-    this.fish = null;
-    this.tension = 0;
-    this.fishDistance = 0;
-    this.runTimer = 2.5;
-    this.running = 0;
-    this.overTimer = 0;
-    this.escapeTimer = 0;
-    this.caughtTimer = 0;
-    this.lastCatch = null;
-    this.toast = null;
-    this.toastUntil = 0;
-    this.clock = 0; // render clock, seconds since start
-    this.ambient = [];
-    for (let i = 0; i < 7; i += 1) {
-      this.ambient.push({
-        x: range(this.rng, 380, 1240), y: range(this.rng, WATER_TOP + 40, 690),
-        speed: range(this.rng, 8, 26) * (this.rng() < 0.5 ? 1 : -1),
-        size: range(this.rng, 14, 34), wobble: range(this.rng, 0, 6.28),
-      });
-    }
-  }
-
-  rod() { return gearById(this.equipped.rod); }
-  reel() { return gearById(this.equipped.reel); }
-  line() { return gearById(this.equipped.line); }
-  bait() { return gearById(this.equipped.bait); }
-
-  say(text, seconds) {
-    this.toast = text;
-    this.toastUntil = this.clock + (seconds || 3);
-  }
-
-  /** Where a cast of `distance` metres lands, in canvas pixels. */
-  bobberPoint(distance) {
-    const t = clamp(distance / 70, 0, 1);
-    return {
-      x: 400 + t * 780,
-      y: WATER_TOP + 150 - t * 95,
+    this.clockMin = DAY.START_MIN;
+    this.coins = 40;
+    this.creel = []; // caught fish not yet sold: {species, weight, value, stars, sold}
+    this.owned = { rod: null, reel: null, line: null, bait: null };
+    this.equipped = {
+      rod: START_GEAR.rod,
+      reel: START_GEAR.reel,
+      line: START_GEAR.line,
+      bait: START_GEAR.bait,
     };
+    this.phase = 'idle'; // idle|charging|flying|waiting|bite|fight|caught|notice
+    this.power = 0;
+    this.bobber = { x: 0, y: 0, targetX: 0, flyT: 0 };
+    this.spot = null;
+    this.waitUntil = 0;
+    this.shadow = { x: 0, y: 0, visible: false };
+    this.biteTimer = 0;
+    this.biteFish = null;
+    this.fight = null;
+    this.caughtFish = null;
+    this.notice = null; // {text, t}
+    this.panel = null; // null|log|shop|help|dayend
+    this.dayStats = null;
+    this.elapsed = 0; // seconds since boot (drives water animation)
+    this.reelTickAcc = 0;
+    this.stats = { casts: 0, hooks: 0, caught: 0, lost: 0, snapped: 0 };
   }
 
-  startDay() {
-    this.day += 1;
-    this.minutes = DAY_START_MINUTES;
-    this.log = [];
-    this.phase = PHASE_IDLE;
-    this.say(`第 ${this.day} 天，清晨 6 点，湖面如镜`, 3);
+  // ---- derived gear effects ----
+  castBonus() {
+    return this.equipped.rod.effect.cast ?? 1;
+  }
+  reelBonus() {
+    return this.equipped.reel.effect.reel ?? 1;
+  }
+  snapThreshold() {
+    const line = this.equipped.line.effect.snap ?? 90;
+    const rod = this.equipped.rod.effect.snap ?? 0;
+    return Math.min(99, line + rod);
+  }
+  biteFactor() {
+    return this.equipped.bait.effect.bite ?? 1;
+  }
+  baitEffect() {
+    return this.equipped.bait.effect;
   }
 
-  // ---- the main update -------------------------------------------------
+  creelValue() {
+    return totalValue(this.creel.filter((f) => !f.sold));
+  }
+  creelCount() {
+    return this.creel.filter((f) => !f.sold).length;
+  }
 
-  step(dt, input) {
-    this.clock += dt;
+  palette() {
+    const hour = Math.floor(this.clockMin / 60);
+    return PALETTES[paletteForHour(hour)];
+  }
+  paletteName() {
+    const hour = Math.floor(this.clockMin / 60);
+    return PALETTES[paletteForHour(hour)].label;
+  }
+
+  // ---- main update: dt seconds, input edges from input.js ----
+  update(dt, input) {
+    this.elapsed += dt;
+    if (this.notice) {
+      this.notice.t -= dt;
+      if (this.notice.t <= 0) this.notice = null;
+    }
+    // The clock runs while fishing; panels pause it.
+    // MIN_PER_SEC is game-minutes per real second, so no /60 here.
+    if (!this.panel) {
+      this.clockMin += dt * DAY.MIN_PER_SEC;
+    }
+
     if (this.panel) {
-      this.handlePanelKeys(input);
+      if (input.click) this.handlePanelClick(input.click);
+      for (const k of input.keys) this.handlePanelKey(k);
       return;
     }
-    // The clock always runs while the player is out fishing.
-    if (this.phase !== PHASE_TITLE && this.phase !== PHASE_DAYOVER) {
-      this.minutes += dt * MINUTES_PER_SECOND;
-      if (this.minutes >= DAY_END_MINUTES) {
-        this.minutes = DAY_END_MINUTES;
-        this.phase = PHASE_DAYOVER;
-        this.panel = null;
-        this.sfx.catch();
-      }
-    }
-    for (const f of this.ambient) {
-      f.x += f.speed * dt;
-      f.wobble += dt * 2;
-      if (f.x < 360) { f.x = 360; f.speed = Math.abs(f.speed); }
-      if (f.x > 1260) { f.x = 1260; f.speed = -Math.abs(f.speed); }
-    }
 
-    if (input.keyPressed('KeyL')) { this.panel = 'log'; return; }
-    if (input.keyPressed('KeyB')) { this.panel = 'shop'; return; }
-    if (input.keyPressed('KeyH')) { this.panel = 'help'; return; }
-    if (input.keyPressed('KeyM')) { this.sfx.muted = !this.sfx.muted; this.say(this.sfx.muted ? '已静音 (M 恢复)' : '声音已开启', 2); }
+    for (const k of input.keys) this.handleKey(k);
+    if (input.click) this.handleHudClick(input.click);
 
     switch (this.phase) {
-      case PHASE_TITLE:
-        if (input.actionPressed) { this.phase = PHASE_IDLE; this.sfx.unlock(); this.say('按住 空格 蓄力，松开抛竿', 4); }
+      case 'idle':
+        if (input.pressed) this.startCharge();
         break;
-      case PHASE_IDLE:
-        if (input.actionHeld && this.creel.length >= 0) {
-          this.phase = PHASE_CHARGING;
-          this.power = 0;
+      case 'charging':
+        if (input.held) {
+          this.power = Math.min(1, this.power + dt / CAST.CHARGE_SECONDS);
+        } else if (input.released) {
+          this.doCast();
         }
         break;
-      case PHASE_CHARGING: {
-        if (input.actionHeld) {
-          this.power = Math.min(1, this.power + dt / CAST_CHARGE_SECONDS);
-        } else {
-          this.cast();
+      case 'flying': {
+        this.bobber.flyT += dt / 0.55;
+        const t = Math.min(1, this.bobber.flyT);
+        const sx = ANGLER.x + 60;
+        const sy = ANGLER.y - 95;
+        this.bobber.x = sx + (this.bobber.targetX - sx) * t;
+        // arc: rise then fall into the water
+        this.bobber.y = sy + (340 - sy) * t - Math.sin(t * Math.PI) * 90;
+        if (t >= 1) {
+          this.bobber.y = 340;
+          sfx.splash();
+          this.phase = 'waiting';
+          this.waitUntil = this.elapsed + this.rng.range(BITE_WAIT.MIN, BITE_WAIT.MAX) * this.biteFactor();
+          this.shadow.visible = true;
+          this.shadow.x = this.bobber.x + this.rng.range(140, 320) * (this.rng.next() < 0.5 ? -1 : 1);
+          this.shadow.y = 360 + this.rng.range(0, 120);
         }
         break;
       }
-      case PHASE_CASTING:
-        this.castAnim += dt;
-        if (this.castAnim >= 0.55) {
-          this.phase = PHASE_WAITING;
-          this.waitTimer = range(this.rng, 2.5, 7) / this.bait().bite;
-          this.approach = 0;
-          this.sfx.splash();
-        }
-        break;
-      case PHASE_WAITING: {
-        this.waitTimer -= dt;
-        this.approach = clamp(1 - this.waitTimer / 7, 0, 1);
-        if (input.actionPressed) {
-          // Yanking the line early: half the time the fish spooks.
-          if (this.rng() < 0.4) {
-            this.say('太早了！鱼被吓跑了…', 2.5);
-            this.phase = PHASE_IDLE;
-          } else {
-            this.say('还没咬钩… 耐心点', 1.5);
-          }
+      case 'waiting': {
+        // a fish shadow swims in toward the bobber
+        const dx = this.bobber.x - this.shadow.x;
+        this.shadow.x += Math.sign(dx) * Math.min(Math.abs(dx), 55 * dt);
+        this.shadow.y += Math.sin(this.elapsed * 2) * 8 * dt;
+        if (input.pressed) {
+          this.notice = { text: '太早了，鱼吓跑了', t: 1.6 };
+          this.phase = 'notice';
+          this.shadow.visible = false;
+          sfx.escape();
           break;
         }
-        if (this.waitTimer <= 0) {
-          this.phase = PHASE_BITE;
-          this.biteTimer = BITE_WINDOW;
-          this.sfx.bite();
+        if (this.elapsed >= this.waitUntil) {
+          const hour = Math.floor(this.clockMin / 60);
+          const sp = availableSpecies(this.spot.id, hour, this.baitEffect(), this.rng);
+          if (!sp) {
+            // nothing in season here right now: wait a little longer
+            this.waitUntil = this.elapsed + this.rng.range(2, 4);
+            break;
+          }
+          this.biteFish = rollFish(sp, this.rng);
+          this.biteTimer = BITE_WINDOW_SECONDS;
+          this.phase = 'bite';
+          sfx.bite();
         }
         break;
       }
-      case PHASE_BITE: {
+      case 'bite': {
         this.biteTimer -= dt;
-        if (input.actionPressed) {
-          this.hookFish();
-        } else if (this.biteTimer <= 0) {
-          this.say('咬钩超时，鱼跑了…', 2.5);
-          this.sfx.escape();
-          this.phase = PHASE_IDLE;
+        if (input.pressed) {
+          this.startFight();
+          break;
+        }
+        if (this.biteTimer <= 0) {
+          this.notice = { text: '跑了…', t: 1.6 };
+          this.phase = 'notice';
+          this.shadow.visible = false;
+          this.stats.lost++;
+          sfx.escape();
         }
         break;
       }
-      case PHASE_FIGHT:
-        this.stepFight(dt, input);
+      case 'fight':
+        this.updateFight(dt, input);
         break;
-      case PHASE_CAUGHT:
-        this.caughtTimer -= dt;
-        if (this.caughtTimer <= 0 || input.actionPressed) this.phase = PHASE_IDLE;
+      case 'caught':
+        if (input.pressed) {
+          this.caughtFish = null;
+          this.phase = 'idle';
+        }
         break;
-      case PHASE_DAYOVER:
-        if (input.actionPressed) this.startDay();
+      case 'notice':
+        if (input.pressed) this.phase = 'idle';
+        else if (!this.notice) this.phase = 'idle';
         break;
       default:
         break;
     }
-  }
 
-  cast() {
-    const rod = this.rod();
-    this.castDistance = 8 + this.power * rod.range;
-    this.bobber = this.bobberPoint(this.castDistance);
-    this.castAnim = 0;
-    this.phase = PHASE_CASTING;
-    this.fish = rollFish(this.rng, this.castDistance, this.minutes, this.bait().rare);
-    this.sfx.cast();
-  }
-
-  hookFish() {
-    this.phase = PHASE_FIGHT;
-    this.tension = 32;
-    this.fishDistance = this.castDistance;
-    this.runTimer = range(this.rng, 1.5, 3);
-    this.running = 0;
-    this.overTimer = 0;
-    this.escapeTimer = 0;
-    this.sfx.hook();
-    this.say(`${this.fish.species.name}上钩了！按住收线，别让线断了`, 2.5);
-  }
-
-  stepFight(dt, input) {
-    const fish = this.fish;
-    const tired = fish.stamina <= 0.25;
-    const pull = tired ? fish.pull * 0.45 : fish.pull;
-    // Runs: the fish suddenly bolts, spiking tension and distance.
-    this.runTimer -= dt;
-    if (this.runTimer <= 0 && !tired) {
-      this.running = range(this.rng, 0.7, 1.4);
-      this.runTimer = range(this.rng, 2, 4.5);
-      this.sfx.splash();
+    // Day end: only once the player is free (never mid-fight).
+    if (this.clockMin >= DAY.END_MIN && (this.phase === 'idle' || this.phase === 'notice')) {
+      this.endDay();
     }
-    if (this.running > 0) {
-      this.running -= dt;
-      this.tension += (26 + pull * 8) * dt;
-      this.fishDistance += (2.5 + pull * 2.2) * dt;
-    }
-    if (input.actionHeld) {
-      const reelRate = 7.5 * this.reel().reel * (1 - pull * 0.12);
-      this.fishDistance -= reelRate * dt;
-      this.tension += (24 + pull * 9) * dt / this.reel().reel;
-      fish.stamina -= dt * 0.34;
-      if (Math.random() < dt * 6) this.sfx.reelTick();
+  }
+
+  startCharge() {
+    this.phase = 'charging';
+    this.power = 0;
+  }
+
+  doCast() {
+    const dist = CAST.MIN_DIST + (CAST.MAX_DIST - CAST.MIN_DIST) * this.power * this.castBonus();
+    const clamped = Math.min(CAST.MAX_DIST, dist);
+    this.spot = SPOTS.find((s) => clamped >= s.min && clamped < s.max) || SPOTS[SPOTS.length - 1];
+    this.bobber.targetX = ANGLER.x + 60 + clamped;
+    this.bobber.x = ANGLER.x + 60;
+    this.bobber.y = ANGLER.y - 95;
+    this.bobber.flyT = 0;
+    this.phase = 'flying';
+    this.stats.casts++;
+    sfx.cast();
+  }
+
+  startFight() {
+    const f = this.biteFish;
+    this.fight = {
+      fish: f,
+      distance: this.bobber.targetX - (ANGLER.x + 60),
+      tension: 45,
+      stamina: 1,
+      snapHold: 0,
+      slackHold: 0,
+      surge: 0,
+      surgeTimer: this.rng.range(1.2, 2.5),
+      reeling: false,
+    };
+    this.phase = 'fight';
+    this.stats.hooks++;
+  }
+
+  updateFight(dt, input) {
+    const fg = this.fight;
+    const f = fg.fish;
+    const mult = f.species.fight;
+    fg.reeling = input.held;
+
+    // Surges: big fish suddenly pull hard for a moment.
+    fg.surgeTimer -= dt;
+    if (fg.surgeTimer <= 0) {
+      fg.surge = this.rng.range(0.7, 1.4);
+      fg.surgeTimer = this.rng.range(1.5, 3.0);
     } else {
-      this.tension -= 34 * dt;
-      this.fishDistance += pull * 1.1 * dt;
-      fish.stamina -= dt * 0.1;
+      fg.surge = Math.max(0, fg.surge - dt * 1.4);
     }
-    this.tension = clamp(this.tension, 0, 100);
-    // Line snap: too much tension for too long.
-    if (this.tension >= this.line().snap) {
-      this.overTimer += dt;
-      if (this.overTimer > 0.35) {
-        this.say('线断了！大鱼跑了…', 3);
-        this.sfx.snap();
-        this.phase = PHASE_IDLE;
-        this.fish = null;
+
+    if (fg.reeling) {
+      fg.tension += (26 + 14 * mult + fg.surge * 22) * dt;
+      const reel = FIGHT.BASE_REEL_SPEED * this.reelBonus();
+      fg.distance -= reel * dt;
+      if (fg.tension >= FIGHT.GREEN_LOW && fg.tension <= FIGHT.GREEN_HIGH) {
+        fg.stamina -= FIGHT.STAMINA_DRAIN * dt;
+      }
+      this.reelTickAcc += dt;
+      if (this.reelTickAcc > 0.12) {
+        this.reelTickAcc = 0;
+        sfx.reelTick();
+      }
+    } else {
+      fg.tension -= 34 * dt;
+      fg.distance += (FIGHT.FISH_PULL * mult + fg.surge * 90) * dt;
+      fg.distance = Math.min(fg.distance, CAST.MAX_DIST + 120);
+    }
+    fg.tension = Math.max(0, Math.min(100, fg.tension));
+
+    // Snap: tension held at/above the line's threshold.
+    if (fg.tension >= this.snapThreshold()) {
+      fg.snapHold += dt;
+      if (fg.snapHold >= FIGHT.SNAP_HOLD_SECONDS) {
+        this.notice = { text: '断线了！', t: 1.8 };
+        this.phase = 'notice';
+        this.fight = null;
+        this.shadow.visible = false;
+        this.stats.snapped++;
+        sfx.snap();
         return;
       }
     } else {
-      this.overTimer = 0;
+      fg.snapHold = 0;
     }
-    // Slack line: the fish shakes free.
-    if (this.tension <= TENSION_ESCAPE_LOW) {
-      this.escapeTimer += dt;
-      if (this.escapeTimer > 1.2) {
-        this.say('线太松，鱼脱钩了…', 3);
-        this.sfx.escape();
-        this.phase = PHASE_IDLE;
-        this.fish = null;
+    // Slack: tension held near zero, the hook slips out.
+    if (fg.tension <= FIGHT.SLACK_TENSION) {
+      fg.slackHold += dt;
+      if (fg.slackHold >= FIGHT.SLACK_HOLD_SECONDS) {
+        this.notice = { text: '脱钩了！', t: 1.8 };
+        this.phase = 'notice';
+        this.fight = null;
+        this.shadow.visible = false;
+        this.stats.lost++;
+        sfx.escape();
         return;
       }
     } else {
-      this.escapeTimer = 0;
+      fg.slackHold = 0;
     }
-    // Landed.
-    if (this.fishDistance <= 2) {
-      this.landFish();
+
+    // Caught: reeled all the way in, or fought to exhaustion.
+    if (fg.distance <= 0 || fg.stamina <= 0) {
+      this.creel.push({ ...f, sold: false });
+      this.caughtFish = f;
+      this.phase = 'caught';
+      this.fight = null;
+      this.shadow.visible = false;
+      this.stats.caught++;
+      sfx.catch();
     }
   }
 
-  landFish() {
-    const fish = this.fish;
-    this.catches += 1;
-    this.creel.push(fish);
-    this.log.push({ fish, sold: false });
-    this.lastCatch = fish;
-    if (!this.biggest || fish.weightKg > this.biggest.weightKg) this.biggest = fish;
-    this.minutes += 10; // landing a fish takes a little of the day
-    this.caughtTimer = 3.2;
-    this.phase = PHASE_CAUGHT;
-    this.sfx.catch();
-    this.fish = null;
+  // ---- keyboard ----
+  handleKey(k) {
+    if (k === 'l' || k === 'L') this.panel = 'log';
+    else if (k === 'b' || k === 'B') this.panel = 'shop';
+    else if (k === 'h' || k === 'H') this.panel = 'help';
+    else if (k === 'm' || k === 'M') {
+      setMuted(!isMuted());
+    }
   }
 
-  // ---- panels, shop and selling ----------------------------------------
-
-  handlePanelKeys(input) {
-    if (input.keyPressed('Escape') || input.keyPressed('KeyL') || input.keyPressed('KeyB') || input.keyPressed('KeyH')) {
+  handlePanelKey(k) {
+    if (k === 'Escape' || k === 'l' || k === 'L' || k === 'b' || k === 'B' || k === 'h' || k === 'H') {
       this.panel = null;
     }
   }
 
-  buy(itemId) {
-    const item = gearById(itemId);
-    if (!item) return false;
-    const kind = item.kind;
-    if (this.owned[kind].includes(item.id)) {
-      this.equipped[kind] = item.id;
-      this.sfx.coin();
-      return true;
+  // ---- mouse: HUD buttons (no panel open) ----
+  handleHudClick(pt) {
+    if (inRect(pt.x, pt.y, HUD_BUTTONS.log)) {
+      this.panel = 'log';
+      sfx.click();
+    } else if (inRect(pt.x, pt.y, HUD_BUTTONS.shop)) {
+      this.panel = 'shop';
+      sfx.click();
+    } else if (inRect(pt.x, pt.y, HUD_BUTTONS.help)) {
+      this.panel = 'help';
+      sfx.click();
     }
-    if (this.coins < item.price) {
-      this.say(`金币不够：${item.name} 要 ${item.price} 金币`, 2.5);
-      return false;
-    }
-    this.coins -= item.price;
-    this.owned[kind].push(item.id);
-    this.equipped[kind] = item.id;
-    this.sfx.coin();
-    this.say(`已购买并装备：${item.name}`, 2.5);
-    return true;
   }
 
-  sellAll() {
-    if (this.creel.length === 0) return 0;
-    let total = 0;
-    for (const f of this.creel) total += f.value;
-    for (const entry of this.log) entry.sold = true;
+  // ---- mouse: inside an open panel ----
+  handlePanelClick(pt) {
+    // close X, top right of the open panel (day-end uses its own frame)
+    const frame = this.panel === 'dayend' ? DAYEND : PANEL;
+    const close = { x: frame.x + frame.w - 52, y: frame.y + 8, w: 40, h: 32 };
+    if (inRect(pt.x, pt.y, close)) {
+      if (this.panel === 'dayend') this.nextDay();
+      else this.panel = null;
+      sfx.click();
+      return;
+    }
+    if (this.panel === 'log') this.handleLogClick(pt);
+    else if (this.panel === 'shop') this.handleShopClick(pt);
+    else if (this.panel === 'dayend') {
+      const btn = { x: DAYEND.x + DAYEND.w / 2 - 110, y: DAYEND.y + DAYEND.h - 76, w: 220, h: 44 };
+      if (inRect(pt.x, pt.y, btn)) this.nextDay();
+    }
+  }
+
+  handleLogClick(pt) {
+    const unsold = this.creel.filter((f) => !f.sold);
+    // sell-all button, bottom right of the panel
+    const sellAll = { x: PANEL.x + PANEL.w - 250, y: PANEL.y + PANEL.h - 64, w: 210, h: 44 };
+    if (inRect(pt.x, pt.y, sellAll) && unsold.length > 0) {
+      const sum = totalValue(unsold);
+      unsold.forEach((f) => { f.sold = true; });
+      this.coins += sum;
+      sfx.coin();
+      return;
+    }
+    // per-row sell buttons
+    const rowsY = PANEL.y + 132;
+    unsold.forEach((f, i) => {
+      const row = { x: PANEL.x + PANEL.w - 170, y: rowsY + i * LOG_ROW_H + 4, w: 84, h: 32 };
+      if (inRect(pt.x, pt.y, row)) {
+        f.sold = true;
+        this.coins += f.value;
+        sfx.coin();
+      }
+    });
+  }
+
+  handleShopClick(pt) {
+    for (const row of shopRows()) {
+      if (row.kind !== 'item') continue;
+      const buy = shopBuyRect(row);
+      if (!inRect(pt.x, pt.y, buy)) continue;
+      const item = row.item;
+      const g = row.group;
+      if (this.owned[g] === item.id) return; // already owned
+      if (this.coins < item.price) {
+        sfx.denied();
+        return;
+      }
+      this.coins -= item.price;
+      this.owned[g] = item.id;
+      this.equipped[g] = { name: item.name, effect: item.effect };
+      sfx.buy();
+      return;
+    }
+  }
+
+  // ---- day end ----
+  endDay() {
+    const unsold = this.creel.filter((f) => !f.sold);
+    const autoSold = totalValue(unsold);
+    unsold.forEach((f) => { f.sold = true; });
+    this.coins += autoSold;
+    this.dayStats = {
+      day: this.day,
+      caught: this.stats.caught,
+      earned: autoSold,
+      coins: this.coins,
+    };
+    this.panel = 'dayend';
+    this.phase = 'idle';
+  }
+
+  nextDay() {
+    this.day++;
+    this.clockMin = DAY.START_MIN;
     this.creel = [];
-    this.coins += total;
-    this.totalEarned += total;
-    this.sfx.coin();
-    this.say(`卖出当日收获，+${total} 金币`, 3);
-    return total;
-  }
-
-  sellOne(index) {
-    if (index < 0 || index >= this.creel.length) return 0;
-    const fish = this.creel.splice(index, 1)[0];
-    this.coins += fish.value;
-    this.totalEarned += fish.value;
-    const entry = this.log.find((e) => e.fish === fish && !e.sold);
-    if (entry) entry.sold = true;
-    this.sfx.coin();
-    return fish.value;
-  }
-
-  dayValue() {
-    return this.creel.reduce((sum, f) => sum + f.value, 0);
-  }
-
-  /** Mouse clicks on HUD buttons and panel buttons. Returns true if handled. */
-  handleClick(x, y) {
-    const inside = (r) => x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
-    if (this.panel === 'shop') {
-      if (inside({ x: 1080, y: 66, w: 30, h: 30 })) { this.panel = null; return true; }
-      const items = GEAR;
-      for (let i = 0; i < items.length; i += 1) {
-        const rowY = 130 + i * 52;
-        if (x >= 190 && x <= 1090 && y >= rowY && y <= rowY + 46) {
-          this.buy(items[i].id);
-          return true;
-        }
-      }
-      return true;
-    }
-    if (this.panel === 'log') {
-      if (inside({ x: 1080, y: 66, w: 30, h: 30 })) { this.panel = null; return true; }
-      if (inside({ x: 830, y: 622, w: 200, h: 38 })) { this.sellAll(); return true; }
-      for (let i = 0; i < this.creel.length; i += 1) {
-        const rowY = 150 + i * 34;
-        if (x >= 190 && x <= 1090 && y >= rowY && y <= rowY + 30) {
-          this.sellOne(i);
-          return true;
-        }
-      }
-      return true;
-    }
-    if (this.panel === 'help') {
-      this.panel = null;
-      return true;
-    }
-    if (this.phase === PHASE_TITLE) return false;
-    if (inside(HUD_BUTTONS.log)) { this.panel = 'log'; return true; }
-    if (inside(HUD_BUTTONS.shop)) { this.panel = 'shop'; return true; }
-    if (inside(HUD_BUTTONS.help)) { this.panel = 'help'; return true; }
-    return false;
+    this.stats.caught = 0;
+    this.stats.lost = 0;
+    this.stats.snapped = 0;
+    this.dayStats = null;
+    this.panel = null;
+    this.phase = 'idle';
   }
 }

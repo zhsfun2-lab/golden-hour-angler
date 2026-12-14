@@ -1,61 +1,48 @@
-// Which fish bites, how heavy it is and what it is worth.
-// The roll depends on where the bobber landed, what time it is and which bait
-// is on the hook, so spots, times and gear all matter.
-import { SPECIES, ZONES, phaseAt } from './config.js';
-import { range, weightedPick } from './random.js';
+// Fish picking: which species can bite at a spot and hour, and how big
+// the one on the line is. Weight is rarity-weighted (a heavy fish is rare);
+// value follows weight so a big fish is worth more.
 
-export function zoneAt(distance) {
-  for (const z of ZONES) if (distance >= z.min && distance < z.max) return z;
-  return ZONES[ZONES.length - 1];
-}
+import { FISH } from './config.js';
 
-/**
- * Roll one fish for a bobber at `distance` metres, at clock `minutes`, with the
- * equipped bait's `rare` multiplier. Rarer fish are heavier to fight and worth
- * more; the legendary pike only shows at night in deep water.
- */
-export function rollFish(rng, distance, minutes, baitRare) {
-  const zone = zoneAt(distance);
-  const phase = phaseAt(minutes);
-  const candidates = [];
-  for (const sp of SPECIES) {
-    if (!sp.zones.includes(zone.id)) continue;
-    if (!sp.times.includes(phase)) continue;
-    // Rarity weights the draw: common fish dominate, rare ones are a treat.
-    let weight = sp.rarity === 1 ? 42 : sp.rarity === 2 ? 16 : sp.rarity === 3 ? 5 : 1.6;
-    if (sp.rarity >= 3) weight *= baitRare;
-    // Deep water tilts the draw toward the bigger species.
-    if (zone.id === 'deep' && sp.rarity >= 2) weight *= 1.4;
-    candidates.push({ value: sp, weight });
+// Species that can bite right now (spot + game hour), with bait modifiers
+// applied as weights. Returns null when nothing is in season.
+export function availableSpecies(spotId, hour, baitEffect, rng) {
+  const entries = [];
+  for (const sp of FISH) {
+    if (!sp.spots.includes(spotId)) continue;
+    if (!sp.hours.includes(hour)) continue;
+    let w = sp.weightRarity;
+    if (sp.rarity === '稀有') w *= baitEffect.rare ?? 1;
+    if (sp.rarity === '传说') w *= baitEffect.legend ?? 1;
+    entries.push([sp, w]);
   }
-  const species = candidates.length > 0
-    ? weightedPick(rng, candidates)
-    : SPECIES[0];
-  // Weight skews toward the small end: a trophy fish is rare by design.
-  const t = Math.pow(rng(), 1.6);
-  const weightKg = species.weightKg[0] + t * (species.weightKg[1] - species.weightKg[0]);
-  const valueFrac = (weightKg - species.weightKg[0]) / (species.weightKg[1] - species.weightKg[0]);
-  const value = Math.max(
-    species.value[0],
-    Math.round(species.value[0] + valueFrac * (species.value[1] - species.value[0])),
-  );
-  return {
-    species,
-    weightKg: Math.round(weightKg * 100) / 100,
-    value,
-    // Fight length and pull strength grow with the fish.
-    distance,
-    stamina: 0.55 + valueFrac * 0.9 + species.fight * 0.35,
-    pull: species.fight * (0.7 + valueFrac * 0.6),
-  };
+  if (entries.length === 0) return null;
+  return rng.weighted(entries);
 }
 
-/** A short, readable label for the catch card and the log. */
-export function fishLabel(fish) {
-  return `${fish.species.name} ${fish.weightKg.toFixed(2)}kg`;
+// Roll one fish of a species: weight (kg, 2 decimals) and value (coins).
+// Value tracks weight inside the species range, with a little jitter.
+export function rollFish(species, rng) {
+  const [wMin, wMax] = species.weight;
+  const [vMin, vMax] = species.value;
+  // rarity-weighted weight: square the roll so heavy fish are uncommon
+  const t = Math.pow(rng.next(), 1.6);
+  const weight = Math.round((wMin + (wMax - wMin) * t) * 100) / 100;
+  const frac = (weight - wMin) / Math.max(0.001, wMax - wMin);
+  const jitter = rng.range(-0.06, 0.06);
+  const value = Math.max(vMin, Math.round(vMin + (vMax - vMin) * Math.min(1, Math.max(0, frac + jitter))));
+  return { species, weight, value, stars: starsFor(species, frac) };
 }
 
-/** Stars for the rarity, e.g. "★★☆☆". */
-export function rarityStars(species) {
-  return '★'.repeat(species.stars) + '☆'.repeat(4 - species.stars);
+// Star rating from the weight percentile inside the species range.
+export function starsFor(species, frac) {
+  if (species.stars >= 4) return frac > 0.75 ? 4 : 3;
+  if (species.stars === 3) return frac > 0.7 ? 4 : 3;
+  if (species.stars === 2) return frac > 0.7 ? 3 : 2;
+  return frac > 0.7 ? 2 : 1;
+}
+
+// A small helper for the log/shop: total value of a list of caught fish.
+export function totalValue(caught) {
+  return caught.reduce((sum, f) => sum + f.value, 0);
 }

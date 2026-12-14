@@ -1,83 +1,120 @@
-// All sound is synthesized with WebAudio: no audio files, no network.
-// The context is created lazily on the first user gesture; every call is
-// guarded so a headless or muted browser never throws.
-export class SoundFX {
-  constructor() {
-    this.ctx = null;
-    this.muted = false;
-  }
+// Synthesised sound effects with WebAudio — no audio files.
+// The context is created lazily on the first user gesture (autoplay policy);
+// every call is guarded so the game never breaks when audio is unavailable
+// (headless screenshots, muted tab, no AudioContext).
 
-  ensure() {
-    if (this.ctx) return this.ctx;
-    try {
+let ctx = null;
+let muted = false;
+
+function ac() {
+  if (muted) return null;
+  try {
+    if (!ctx) {
       const AC = window.AudioContext || window.webkitAudioContext;
       if (!AC) return null;
-      this.ctx = new AC();
-    } catch {
-      this.ctx = null;
+      ctx = new AC();
     }
-    return this.ctx;
-  }
-
-  unlock() {
-    const ctx = this.ensure();
-    if (ctx && ctx.state === 'suspended') ctx.resume().catch(() => {});
-  }
-
-  /** A short oscillator blip: frequency slides from `from` to `to`. */
-  blip(from, to, seconds, type, gain) {
-    if (this.muted) return;
-    const ctx = this.ensure();
-    if (!ctx) return;
-    try {
-      const t = ctx.currentTime;
-      const osc = ctx.createOscillator();
-      const g = ctx.createGain();
-      osc.type = type || 'sine';
-      osc.frequency.setValueAtTime(from, t);
-      osc.frequency.exponentialRampToValueAtTime(Math.max(1, to), t + seconds);
-      g.gain.setValueAtTime(gain || 0.15, t);
-      g.gain.exponentialRampToValueAtTime(0.001, t + seconds);
-      osc.connect(g).connect(ctx.destination);
-      osc.start(t);
-      osc.stop(t + seconds + 0.02);
-    } catch { /* sound is decoration; never break the game */ }
-  }
-
-  /** Filtered noise burst, for splashes and the cast whoosh. */
-  noise(seconds, filterFreq, gain) {
-    if (this.muted) return;
-    const ctx = this.ensure();
-    if (!ctx) return;
-    try {
-      const t = ctx.currentTime;
-      const len = Math.max(1, Math.floor(ctx.sampleRate * seconds));
-      const buf = ctx.createBuffer(1, len, ctx.sampleRate);
-      const data = buf.getChannelData(0);
-      for (let i = 0; i < len; i += 1) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
-      const src = ctx.createBufferSource();
-      src.buffer = buf;
-      const filter = ctx.createBiquadFilter();
-      filter.type = 'lowpass';
-      filter.frequency.value = filterFreq || 1200;
-      const g = ctx.createGain();
-      g.gain.setValueAtTime(gain || 0.2, t);
-      g.gain.exponentialRampToValueAtTime(0.001, t + seconds);
-      src.connect(filter).connect(g).connect(ctx.destination);
-      src.start(t);
-    } catch { /* see blip */ }
-  }
-
-  cast() { this.noise(0.35, 900, 0.12); this.blip(300, 700, 0.18, 'sine', 0.06); }
-  splash() { this.noise(0.4, 1600, 0.25); }
-  bite() { this.blip(880, 1320, 0.12, 'square', 0.12); this.blip(1320, 1760, 0.1, 'square', 0.1); }
-  hook() { this.blip(220, 440, 0.12, 'triangle', 0.18); }
-  reelTick() { this.blip(1400, 1400, 0.03, 'square', 0.05); }
-  snap() { this.noise(0.15, 3000, 0.2); this.blip(500, 90, 0.25, 'sawtooth', 0.12); }
-  escape() { this.blip(400, 140, 0.4, 'sine', 0.12); }
-  coin() { this.blip(988, 988, 0.08, 'sine', 0.12); setTimeout(() => this.blip(1319, 1319, 0.14, 'sine', 0.12), 70); }
-  catch() {
-    const notes = [523, 659, 784, 1047];
-    notes.forEach((n, i) => setTimeout(() => this.blip(n, n, 0.22, 'triangle', 0.14), i * 90));
+    if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+    return ctx;
+  } catch {
+    return null;
   }
 }
+
+export function setMuted(m) {
+  muted = m;
+}
+export function isMuted() {
+  return muted;
+}
+
+// A short oscillator blip: freq slides from `from` to `to` over `dur`.
+function blip({ from = 440, to = 440, dur = 0.12, type = 'sine', gain = 0.15, when = 0 }) {
+  const c = ac();
+  if (!c) return;
+  try {
+    const t0 = c.currentTime + when;
+    const o = c.createOscillator();
+    const g = c.createGain();
+    o.type = type;
+    o.frequency.setValueAtTime(from, t0);
+    o.frequency.exponentialRampToValueAtTime(Math.max(1, to), t0 + dur);
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.exponentialRampToValueAtTime(gain, t0 + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    o.connect(g).connect(c.destination);
+    o.start(t0);
+    o.stop(t0 + dur + 0.05);
+  } catch {
+    /* ignore */
+  }
+}
+
+// Filtered noise burst (splashes, snaps, whooshes).
+function noise({ dur = 0.2, gain = 0.2, freq = 1200, type = 'bandpass', when = 0, slideTo = null }) {
+  const c = ac();
+  if (!c) return;
+  try {
+    const t0 = c.currentTime + when;
+    const len = Math.max(1, Math.floor(c.sampleRate * dur));
+    const buf = c.createBuffer(1, len, c.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+    const src = c.createBufferSource();
+    src.buffer = buf;
+    const f = c.createBiquadFilter();
+    f.type = type;
+    f.frequency.setValueAtTime(freq, t0);
+    if (slideTo) f.frequency.exponentialRampToValueAtTime(slideTo, t0 + dur);
+    const g = c.createGain();
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.exponentialRampToValueAtTime(gain, t0 + 0.015);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    src.connect(f).connect(g).connect(c.destination);
+    src.start(t0);
+    src.stop(t0 + dur + 0.05);
+  } catch {
+    /* ignore */
+  }
+}
+
+export const sfx = {
+  click() {
+    blip({ from: 660, to: 520, dur: 0.06, type: 'triangle', gain: 0.1 });
+  },
+  cast() {
+    noise({ dur: 0.35, gain: 0.12, freq: 900, slideTo: 2600 });
+  },
+  splash() {
+    noise({ dur: 0.3, gain: 0.22, freq: 1400, slideTo: 500 });
+    blip({ from: 300, to: 90, dur: 0.18, type: 'sine', gain: 0.12 });
+  },
+  bite() {
+    blip({ from: 880, to: 880, dur: 0.1, type: 'sine', gain: 0.18 });
+    blip({ from: 1318, to: 1318, dur: 0.14, type: 'sine', gain: 0.16, when: 0.09 });
+  },
+  reelTick() {
+    blip({ from: 1200, to: 1000, dur: 0.03, type: 'square', gain: 0.04 });
+  },
+  snap() {
+    noise({ dur: 0.15, gain: 0.3, freq: 3200, type: 'highpass' });
+  },
+  escape() {
+    blip({ from: 420, to: 140, dur: 0.35, type: 'sawtooth', gain: 0.08 });
+  },
+  catch() {
+    // small rising fanfare
+    const notes = [523, 659, 784, 1047];
+    notes.forEach((n, i) => blip({ from: n, to: n, dur: 0.16, type: 'triangle', gain: 0.14, when: i * 0.09 }));
+  },
+  coin() {
+    blip({ from: 988, to: 988, dur: 0.08, type: 'sine', gain: 0.14 });
+    blip({ from: 1319, to: 1319, dur: 0.16, type: 'sine', gain: 0.14, when: 0.07 });
+  },
+  buy() {
+    blip({ from: 784, to: 988, dur: 0.12, type: 'triangle', gain: 0.14 });
+  },
+  denied() {
+    blip({ from: 220, to: 180, dur: 0.14, type: 'square', gain: 0.08 });
+  },
+};
